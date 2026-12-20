@@ -23,17 +23,19 @@ import java.util.List;
 
 public class IceBoatClient implements ClientModInitializer {
 
-    // --- ustawienia ---
-    private static final double MAX_LOOKAHEAD = 20.0;  // jak daleko patrzy w przod (bloki)
-    private static final double STEP = 0.5;            // krok skanowania
-    private static final double SIDE = 0.8;            // szerokosc lodzi (po bokach od srodka)
-    private static final double PLAYER_RADIUS = 3.5;   // minimalny odstep od innych graczy
-    private static final int MAX_ANGLE = 80;           // maks. skret skanowany w lewo/prawo
+    private static final double MIN_LOOKAHEAD = 24.0;
+    private static final double MAX_LOOKAHEAD = 64.0;
+    private static final double SIDE = 0.8;
+    private static final double PLAYER_RADIUS = 3.5;
+    private static final int MAX_ANGLE = 90;
     private static final int ANGLE_STEP = 5;
-    private static final double BRAKE_BELOW = 3.0;     // jak droga < tyle => hamuj
+    private static final double KEEP_DIRECTION = 0.15; // im wieksze, tym mocniej trzyma kierunek
+    private static final double DIRECTION_FOLLOW = 0.15; // jak szybko kierunek dopasowuje sie do zakretu
 
     private static boolean enabled = false;
     private static boolean holding = false;
+    private static boolean hasTravelYaw = false;
+    private static double travelYaw = 0;
 
     @Override
     public void onInitializeClient() {
@@ -59,6 +61,7 @@ public class IceBoatClient implements ClientModInitializer {
 
     private static void set(boolean value, FabricClientCommandSource src) {
         enabled = value;
+        hasTravelYaw = false; // przy kazdym wlaczeniu zapamietuje kierunek od nowa
         if (!enabled) releaseKeys(Minecraft.getInstance());
         src.sendFeedback(Component.literal("IceBoat Auto: " + (enabled ? "WLACZONY" : "WYLACZONY")));
     }
@@ -88,10 +91,10 @@ public class IceBoatClient implements ClientModInitializer {
         Entity boat = p.getVehicle();
         if (boat == null || !isBoat(boat) || boat.getControllingPassenger() != p) {
             if (holding) releaseKeys(mc);
+            hasTravelYaw = false;
             return;
         }
 
-        // inni gracze (bez nas, bez pasazerow naszej lodzi, bez spectatorow)
         List<Player> others = new ArrayList<>();
         for (Player o : level.players()) {
             if (o == p || o.isSpectator()) continue;
@@ -100,39 +103,54 @@ public class IceBoatClient implements ClientModInitializer {
         }
 
         double yaw = boat.getYRot();
+        if (!hasTravelYaw) {
+            travelYaw = yaw;
+            hasTravelYaw = true;
+        }
+
         double bx = boat.getX();
         double bz = boat.getZ();
         double by = boat.getY();
         int under = Mth.floor(by - 0.5);
+        double speed = boat.getDeltaMovement().horizontalDistance(); // bloki na tick
+        double lookahead = Mth.clamp(speed * 20.0, MIN_LOOKAHEAD, MAX_LOOKAHEAD);
 
-        int bestOff = 0;
+        double bestAbs = yaw;
         double bestScore = -1e9;
         double bestLen = 0;
 
         for (int off = -MAX_ANGLE; off <= MAX_ANGLE; off += ANGLE_STEP) {
-            double len = rayLength(level, others, bx, bz, by, under, yaw + off);
-            double score = len - Math.abs(off) * 0.06;
+            double abs = yaw + off;
+            double len = rayLength(level, others, bx, bz, by, under, abs, lookahead);
+            double away = Math.abs(Mth.wrapDegrees(abs - travelYaw));
+            double score = len - away * KEEP_DIRECTION * (lookahead / 24.0);
             if (score > bestScore) {
                 bestScore = score;
-                bestOff = off;
+                bestAbs = abs;
                 bestLen = len;
             }
         }
+
+        // kierunek podrozy powoli dopasowuje sie do drogi (tak "uczy sie" zakretow)
+        if (bestLen >= 8.0) {
+            travelYaw += Mth.wrapDegrees(bestAbs - travelYaw) * DIRECTION_FOLLOW;
+        }
+
+        double diff = Mth.wrapDegrees(bestAbs - yaw); // dodatni => skret w prawo
 
         boolean forward = true;
         boolean back = false;
         boolean left = false;
         boolean right = false;
 
-        if (bestLen < BRAKE_BELOW) {
-            // nic przed nami (sciana / brak lodu / gracz) -> hamuj
+        double brakeDist = Math.max(3.0, speed * 6.0);
+        if (bestLen < brakeDist) {
             forward = false;
             back = true;
         } else {
-            // dodatni offset => yaw rosnie => skret w prawo
-            if (bestOff > 3) right = true;
-            else if (bestOff < -3) left = true;
-            if (Math.abs(bestOff) > 50) forward = false; // ostry zakret - nie dodawaj gazu
+            if (diff > 3) right = true;
+            else if (diff < -3) left = true;
+            if (Math.abs(diff) > 50) forward = false;
         }
 
         mc.options.keyUp.setDown(forward);
@@ -142,19 +160,19 @@ public class IceBoatClient implements ClientModInitializer {
         holding = true;
     }
 
-    /** Zwraca dlugosc (w blokach) bezpiecznej trasy po lodzie w danym kierunku. */
     private static double rayLength(ClientLevel level, List<Player> others,
-                                    double bx, double bz, double by, int under, double yawDeg) {
+                                    double bx, double bz, double by, int under,
+                                    double yawDeg, double maxDist) {
         double rad = Math.toRadians(yawDeg);
         double dx = -Math.sin(rad);
         double dz = Math.cos(rad);
-        double px = -dz; // wektor prostopadly
+        double px = -dz;
         double pz = dx;
 
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        double d = STEP * 2; // zaczynamy troche przed lodzia
+        double d = 1.0;
         double last = 0;
-        for (; d <= MAX_LOOKAHEAD; d += STEP) {
+        while (d <= maxDist) {
             double cx = bx + dx * d;
             double cz = bz + dz * d;
 
@@ -177,6 +195,7 @@ public class IceBoatClient implements ClientModInitializer {
                 if (!above.getCollisionShape(level, pos).isEmpty()) return last;
             }
             last = d;
+            d += (d < 8.0) ? 0.5 : 1.0;
         }
         return last;
     }
