@@ -24,15 +24,19 @@ import java.util.List;
 public class IceBoatClient implements ClientModInitializer {
 
     // ---------- USTAWIENIA (do dostrajania) ----------
-    private static final double MIN_LOOKAHEAD = 24.0;
+    private static final double MAX_SPEED = 1.3;       // limit predkosci (bloki na tick). Mniej = bezpieczniej
+    private static final double MIN_LOOKAHEAD = 28.0;
     private static final double MAX_LOOKAHEAD = 64.0;
-    private static final double LEG2_MAX = 30.0;      // jak daleko patrzy za zakret
-    private static final double SIDE = 0.8;
+    private static final double LEG2_MAX = 30.0;
+    private static final double SIDE = 1.2;            // margines od scian (bloki od srodka lodzi)
     private static final double PLAYER_RADIUS = 3.5;
-    private static final double KEEP_DIRECTION = 0.10; // trzymanie kierunku poczatkowego
-    private static final double DAMPING = 7.0;         // tlumienie bujania (wieksze = mniej bujania)
-    private static final double DEADBAND = 2.5;        // martwa strefa skretu (stopnie)
+    private static final double KEEP_DIRECTION = 0.10;
+    private static final double DAMPING = 7.0;
+    private static final double DEADBAND = 2.5;
     private static final double DIRECTION_FOLLOW = 0.15;
+    private static final double CENTER_STRENGTH = 4.0; // sila trzymania srodka drogi
+    private static final double CENTER_MAX_BIAS = 15.0;
+    private static final double STOP_FACTOR = 10.0;    // ile blokow na kazdy 1 blok/tick predkosci potrzeba do zatrzymania
 
     private static boolean enabled = false;
     private static boolean holding = false;
@@ -119,14 +123,13 @@ public class IceBoatClient implements ClientModInitializer {
 
         var vel = boat.getDeltaMovement();
         double speed = vel.horizontalDistance();
-        // kierunek ruchu (lodz na lodzie slizga sie bokiem), a gdy stoi - kierunek dziobu
         double ref = speed > 0.2 ? Math.toDegrees(Math.atan2(-vel.x, vel.z)) : yaw;
 
         double bx = boat.getX();
         double bz = boat.getZ();
         double by = boat.getY();
         int under = Mth.floor(by - 0.5);
-        double lookahead = Mth.clamp(speed * 20.0, MIN_LOOKAHEAD, MAX_LOOKAHEAD);
+        double lookahead = Mth.clamp(speed * 22.0, MIN_LOOKAHEAD, MAX_LOOKAHEAD);
 
         // ---------- planowanie 2 odcinkow: prosto, a potem za zakret ----------
         double bestTotal = -1e9;
@@ -134,20 +137,19 @@ public class IceBoatClient implements ClientModInitializer {
 
         for (int off1 = -90; off1 <= 90; off1 += 10) {
             double a1 = ref + off1;
-            double l1 = rayLength(level, others, bx, bz, by, under, a1, lookahead);
+            double l1 = rayLength(level, others, bx, bz, by, under, a1, lookahead, SIDE);
             double score = l1 - Math.abs(Mth.wrapDegrees(a1 - travelYaw)) * KEEP_DIRECTION;
 
             double a2 = a1;
             double l2 = 0;
             if (l1 > 2.0 && l1 < lookahead - 0.5) {
-                // lod sie konczy -> sprawdz dokad prowadzi dalej (zakret)
                 double rad = Math.toRadians(a1);
                 double px = bx + (-Math.sin(rad)) * (l1 - 0.5);
                 double pz = bz + Math.cos(rad) * (l1 - 0.5);
                 for (int off2 = -90; off2 <= 90; off2 += 20) {
                     if (off2 == 0) continue;
                     double aa = a1 + off2;
-                    double ll = rayLength(level, others, px, pz, by, under, aa, LEG2_MAX);
+                    double ll = rayLength(level, others, px, pz, by, under, aa, LEG2_MAX, SIDE);
                     if (ll > l2) {
                         l2 = ll;
                         a2 = aa;
@@ -164,7 +166,7 @@ public class IceBoatClient implements ClientModInitializer {
             }
         }
 
-        // ---------- punkt celu na trasie (zaczyna skret przed zakretem) ----------
+        // ---------- punkt celu na trasie ----------
         double aimDist = Mth.clamp(speed * 5.0 + 4.0, 6.0, 24.0);
         double targetYaw = bestA1;
         if (bestL2 > 0 && aimDist > bestL1) {
@@ -178,6 +180,16 @@ public class IceBoatClient implements ClientModInitializer {
             targetYaw = Math.toDegrees(Math.atan2(-(qx - bx), qz - bz));
         }
 
+        // ---------- trzymanie srodka drogi ----------
+        if (speed > 0.2) {
+            double rightD = rayLength(level, others, bx, bz, by, under, ref + 90, 8.0, 0.0);
+            double leftD = rayLength(level, others, bx, bz, by, under, ref - 90, 8.0, 0.0);
+            if (rightD < 8.0 || leftD < 8.0) {
+                double bias = Mth.clamp((rightD - leftD) / 2.0 * CENTER_STRENGTH, -CENTER_MAX_BIAS, CENTER_MAX_BIAS);
+                targetYaw += bias; // dodatni => wiecej miejsca z prawej => w prawo
+            }
+        }
+
         double pathLen = bestL1 + bestL2;
         if (pathLen >= 8.0) {
             travelYaw += Mth.wrapDegrees(targetYaw - travelYaw) * DIRECTION_FOLLOW;
@@ -187,19 +199,26 @@ public class IceBoatClient implements ClientModInitializer {
         double error = Mth.wrapDegrees(targetYaw - yaw); // dodatni => w prawo
         double predicted = error - yawRate * DAMPING;
 
-        boolean forward = true;
-        boolean back = false;
         boolean left = false;
         boolean right = false;
+        if (predicted > DEADBAND) right = true;
+        else if (predicted < -DEADBAND) left = true;
 
-        double brakeDist = Math.max(3.0, speed * 6.0);
-        if (pathLen < brakeDist) {
+        // ---------- gaz i hamulec ----------
+        double need = speed * STOP_FACTOR + 3.0; // droga potrzebna na zatrzymanie
+        double lv = speed > 0.15
+                ? rayLength(level, others, bx, bz, by, under, ref, lookahead, SIDE)
+                : lookahead;
+
+        boolean forward;
+        boolean back = false;
+        if (pathLen < need || lv < need * 0.7) {
             forward = false;
-            back = true;
+            back = speed > 0.15; // hamuj tylko gdy sie jedzie (nie cofaj w miejscu)
         } else {
-            if (predicted > DEADBAND) right = true;
-            else if (predicted < -DEADBAND) left = true;
-            if (Math.abs(error) > 45) forward = false;
+            boolean sharp = Math.abs(error) > 25 && speed > 0.5;
+            forward = speed < MAX_SPEED && !sharp && Math.abs(error) <= 45;
+            if (sharp && speed > 0.9) back = true; // mocno za szybko na zakret
         }
 
         mc.options.keyUp.setDown(forward);
@@ -209,14 +228,16 @@ public class IceBoatClient implements ClientModInitializer {
         holding = true;
     }
 
+    /** Dlugosc bezpiecznej trasy po lodzie; side = polowa szerokosci sprawdzanego pasa. */
     private static double rayLength(ClientLevel level, List<Player> others,
                                     double bx, double bz, double by, int under,
-                                    double yawDeg, double maxDist) {
+                                    double yawDeg, double maxDist, double side) {
         double rad = Math.toRadians(yawDeg);
         double dx = -Math.sin(rad);
         double dz = Math.cos(rad);
         double px = -dz;
         double pz = dx;
+        int lanes = side > 0.0 ? 1 : 0;
 
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         double d = 1.0;
@@ -233,9 +254,9 @@ public class IceBoatClient implements ClientModInitializer {
                 }
             }
 
-            for (int i = -1; i <= 1; i++) {
-                double sx = cx + px * SIDE * i;
-                double sz = cz + pz * SIDE * i;
+            for (int i = -lanes; i <= lanes; i++) {
+                double sx = cx + px * side * i;
+                double sz = cz + pz * side * i;
                 pos.set(Mth.floor(sx), under, Mth.floor(sz));
                 BlockState floor = level.getBlockState(pos);
                 if (!floor.is(BlockTags.ICE)) return last;
